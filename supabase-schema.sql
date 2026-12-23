@@ -154,3 +154,48 @@ begin
  return coalesce(good,false);
 end; $$;
 grant execute on function public.verify_admin_pin(text) to anon, authenticated;
+
+
+-- Prevent the same YouTube video from appearing more than once while waiting or playing.
+-- The partial unique index is the final concurrency guard for simultaneous requests.
+create unique index if not exists queue_one_active_track_per_video_id
+on public.queue (video_id)
+where status in ('waiting', 'playing');
+
+-- Atomically insert a new track or return the existing active track on conflict.
+create or replace function public.add_track(
+  p_video_id text,
+  p_title text,
+  p_channel text,
+  p_thumbnail text,
+  p_requester text default 'ผู้ใช้ QR'
+) returns uuid
+language plpgsql
+security definer
+set search_path = public, extensions
+as $function$
+declare
+  new_id uuid;
+begin
+  if length(p_video_id) > 20 or length(p_title) > 300 then
+    raise exception 'ข้อมูลเพลงไม่ถูกต้อง';
+  end if;
+
+  insert into public.queue (
+    video_id, title, channel, thumbnail, requester
+  )
+  values (
+    p_video_id,
+    p_title,
+    p_channel,
+    p_thumbnail,
+    left(coalesce(p_requester, 'ผู้ใช้ QR'), 60)
+  )
+  on conflict (video_id)
+    where status in ('waiting', 'playing')
+  do update set video_id = excluded.video_id
+  returning id into new_id;
+
+  return new_id;
+end;
+$function$;
