@@ -157,12 +157,12 @@ grant execute on function public.verify_admin_pin(text) to anon, authenticated;
 
 
 -- Prevent the same YouTube video from appearing more than once while waiting or playing.
--- The partial unique index is the final concurrency guard for simultaneous requests.
+-- The partial unique index is the final database-level concurrency guard.
 create unique index if not exists queue_one_active_track_per_video_id
 on public.queue (video_id)
 where status in ('waiting', 'playing');
 
--- Atomically insert a new track or return the existing active track on conflict.
+-- Serialize requests for the same video ID, then return the existing active row if present.
 create or replace function public.add_track(
   p_video_id text,
   p_title text,
@@ -177,8 +177,24 @@ as $function$
 declare
   new_id uuid;
 begin
-  if length(p_video_id) > 20 or length(p_title) > 300 then
+  if p_video_id is null or btrim(p_video_id) = ''
+     or length(p_video_id) > 20 or length(p_title) > 300 then
     raise exception 'ข้อมูลเพลงไม่ถูกต้อง';
+  end if;
+
+  -- Same-video calls wait for one another; unrelated videos can proceed concurrently.
+  perform pg_advisory_xact_lock(hashtextextended(p_video_id, 0));
+
+  select id into new_id
+  from public.queue
+  where video_id = p_video_id
+    and status in ('waiting', 'playing')
+  order by position
+  limit 1
+  for update;
+
+  if new_id is not null then
+    return new_id;
   end if;
 
   insert into public.queue (
@@ -191,9 +207,6 @@ begin
     p_thumbnail,
     left(coalesce(p_requester, 'ผู้ใช้ QR'), 60)
   )
-  on conflict (video_id)
-    where status in ('waiting', 'playing')
-  do update set video_id = excluded.video_id
   returning id into new_id;
 
   return new_id;
